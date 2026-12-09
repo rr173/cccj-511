@@ -1,0 +1,731 @@
+#!/usr/bin/env python3
+"""borg-trash: revocable ("soft") deletion for local Borg repositories.
+
+A staged archive is renamed into a reserved hidden namespace inside the same
+repository.  Its original name becomes free immediately while all data stays
+intact.  A durable credential token is returned; the token identifies exactly
+the archive instance that was taken off the normal list.
+
+Credential state lives in an append-only, CRC-protected, fsync'd journal
+(<repo>/borg-trash/journal.log).  Every credential change is written as an
+intent record followed by a committed record; crash replay either completes or
+rolls back the change, so a torn tail can never leave a half-applied state.
+
+Snapshot isolation for extracts comes from Borg itself: an extract pins the
+archive by its ID at start time and holds a read lock, so concurrent backups,
+credential operations and compaction serialise against it and each extract
+outputs the exact archive it started with.
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import secrets
+import subprocess
+import sys
+import time
+import zlib
+
+HIDDEN_PREFIX = ".borgtrash-"
+JOURNAL_NAME = "journal.log"
+LOCK_NAME = "journal.lock"
+SCHEMA_VERSION = 1
+DEFAULT_LOCK_WAIT = "60"
+# Legacy location used by older builds; kept only for one-time migration.
+LEGACY_META_DIR_NAME = "borg-trash"
+
+
+class TrashError(Exception):
+    """User-facing error; carried message is printed verbatim."""
+
+
+class Journal:
+    """Append-only credential journal with two-phase records and replay."""
+
+    def __init__(self, repo):
+        self.repo = os.path.abspath(repo)
+        # State MUST live outside the Borg repository: a Borg transaction
+        # (rename/delete/check) rewrites the repository directory and would
+        # otherwise roll back or drop journal files placed inside it.
+        self.meta_dir = self._state_dir_for(self.repo)
+        self.path = os.path.join(self.meta_dir, JOURNAL_NAME)
+        self.lock_path = os.path.join(self.meta_dir, LOCK_NAME)
+        self.legacy_meta_dir = os.path.join(self.repo, LEGACY_META_DIR_NAME)
+        self._lock_fh = None
+        # token -> credential dict
+        self.creds = {}
+        # list of raw record dicts in append order
+        self.records = []
+
+    @staticmethod
+    def _state_dir_for(repo_abs):
+        override = os.environ.get("BORG_TRASH_STATE_DIR")
+        if override:
+            # one tree per repository, keyed by its absolute path
+            safe = repo_abs.strip("/").replace("/", "_") or "root"
+            return os.path.join(os.path.abspath(override), safe)
+        # default: a sibling directory next to the repository
+        parent = os.path.dirname(repo_abs)
+        base = os.path.basename(repo_abs)
+        return os.path.join(parent, ".borg-trash-state-" + base)
+
+    def _migrate_legacy_state(self):
+        """Move a pre-existing in-repo state directory out, once, if needed."""
+        legacy_journal = os.path.join(self.legacy_meta_dir, JOURNAL_NAME)
+        if not os.path.isfile(legacy_journal):
+            return
+        os.makedirs(self.meta_dir, exist_ok=True)
+        if os.path.exists(self.path) and os.path.getsize(self.path) > 0:
+            # new location already authoritative; just drop the stale legacy copy
+            self._purge_legacy_dir()
+            return
+        # move the journal out of the repository transaction zone first.
+        try:
+            if os.path.exists(self.path):
+                os.remove(self.path)
+            os.replace(legacy_journal, self.path)
+        except OSError:
+            return  # keep legacy in place; retry on a later exclusive open
+        self._purge_legacy_dir()
+
+    def _purge_legacy_dir(self):
+        for name in (JOURNAL_NAME, LOCK_NAME):
+            try:
+                os.remove(os.path.join(self.legacy_meta_dir, name))
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+        try:
+            os.rmdir(self.legacy_meta_dir)
+        except OSError:
+            pass
+
+    # ------------------------------------------------------------------ setup
+    def open_lock(self, shared=False):
+        self.check_repository()
+        os.makedirs(self.meta_dir, exist_ok=True)
+        if not shared:
+            # migration writes files, so it is only safe under the exclusive lock
+            self._lock_fh = open(self.lock_path, "a+")
+            fcntl.flock(self._lock_fh.fileno(), fcntl.LOCK_EX)
+            self._shared = False
+            self._migrate_legacy_state()
+            return
+        self._lock_fh = open(self.lock_path, "a+")
+        fcntl.flock(self._lock_fh.fileno(), fcntl.LOCK_SH)
+        self._shared = shared
+
+    def upgrade_lock(self):
+        """SH -> EX (blocks only while other shared holders are active)."""
+        if not getattr(self, "_shared", False):
+            return
+        fcntl.flock(self._lock_fh.fileno(), fcntl.LOCK_EX)
+        self._shared = False
+
+    def downgrade_lock(self):
+        fcntl.flock(self._lock_fh.fileno(), fcntl.LOCK_SH)
+        self._shared = True
+
+    def close(self):
+        if self._lock_fh is not None:
+            fcntl.flock(self._lock_fh.fileno(), fcntl.LOCK_UN)
+            self._lock_fh.close()
+            self._lock_fh = None
+
+    def __enter__(self):
+        self.open_lock()
+        self.replay()
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def check_repository(self):
+        """Fail early with a clear message unless repo looks like a Borg repo."""
+        if not os.path.isdir(self.repo):
+            raise TrashError("repository path does not exist or is not a "
+                             "directory: %s" % self.repo)
+        if not os.path.isfile(os.path.join(self.repo, "config")):
+            raise TrashError("no Borg configuration found at %s; is this a "
+                             "Borg repository?" % self.repo)
+
+    # ----------------------------------------------------------------- record
+    @staticmethod
+    def _encode(record):
+        payload = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+        crc = zlib.crc32(payload) & 0xFFFFFFFF
+        return payload + b" " + ("%08x" % crc).encode() + b"\n"
+
+    def _append(self, record):
+        """Append one record atomically and durably (fsync file + directory)."""
+        os.makedirs(self.meta_dir, exist_ok=True)
+        line = self._encode(record)
+        # write to a fresh fd so a torn process leaves at most a partial last
+        # line, never a corrupted previously committed line.
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            view = memoryview(line)
+            while view:
+                n = os.write(fd, view)
+                view = view[n:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        dfd = os.open(self.meta_dir, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+        self.records.append(record)
+
+    # ----------------------------------------------------------------- replay
+    def replay(self):
+        """Load the journal and resolve any uncommitted intents.
+
+        A torn or corrupt tail line is skipped; parsing resynchronises at the
+        next newline so later, intact records still take effect.
+        """
+        self.creds = {}
+        self.records = []
+        self._pending = {}
+        if not os.path.exists(self.path):
+            return
+        pending_intents = {}
+        with open(self.path, "rb") as fh:
+            for raw in fh:
+                if not raw.endswith(b"\n"):
+                    # torn final line: ignore it and stop (nothing follows)
+                    break
+                try:
+                    payload, crc_hex = raw.rstrip(b"\n").rsplit(b" ", 1)
+                    if ("%08x" % (zlib.crc32(payload) & 0xFFFFFFFF)).encode() != crc_hex:
+                        continue
+                    rec = json.loads(payload.decode())
+                    if not all(k in rec for k in ("op", "phase", "token")):
+                        continue
+                except Exception:
+                    # corrupt line: skip and resynchronise at the next line
+                    continue
+                self.records.append(rec)
+                op = rec["op"]
+                tok = rec["token"]
+                if rec["phase"] == "intent":
+                    pending_intents[tok] = rec
+                elif rec["phase"] == "committed":
+                    pending_intents.pop(tok, None)
+                    self._apply_committed(rec)
+                elif rec["phase"] == "aborted":
+                    pending_intents.pop(tok, None)
+                    self._apply_aborted(rec)
+
+        # resolve intents that never got a committed/aborted record
+        if getattr(self, "_shared", False) and pending_intents:
+            # readers normally hold only a shared lock; recovery needs to
+            # append records, so upgrade to exclusive for the heal, then drop
+            # back to shared.
+            self.upgrade_lock()
+            for rec in pending_intents.values():
+                self._resolve_pending(rec)
+            self.downgrade_lock()
+        elif pending_intents:
+            for rec in pending_intents.values():
+                self._resolve_pending(rec)
+        self._pending = {}
+
+    def _apply_committed(self, rec):
+        op = rec["op"]
+        tok = rec["token"]
+        if op == "stage":
+            self.creds[tok] = dict(rec["cred"], status="active")
+        elif op == "restore":
+            if tok in self.creds:
+                self.creds[tok]["status"] = "restored"
+        elif op == "purge":
+            if tok in self.creds:
+                self.creds[tok]["status"] = "purged"
+
+    def _apply_aborted(self, rec):
+        op = rec["op"]
+        tok = rec["token"]
+        if op == "stage":
+            # archive never left the normal list; no credential is created
+            self.creds.pop(tok, None)
+        elif op == "restore":
+            if tok in self.creds:
+                self.creds[tok]["status"] = "active"
+        elif op == "purge":
+            if tok in self.creds:
+                self.creds[tok]["status"] = "active"
+
+    def _resolve_pending(self, rec):
+        """Crash recovery: finish or roll back an intent without a verdict."""
+        op = rec["op"]
+        tok = rec["token"]
+        if op == "stage":
+            hidden = rec["hidden_name"]
+            original = rec["cred"]["original_name"]
+            if self._borg_archive_exists(hidden) and not self._borg_archive_exists(original):
+                # rename happened, commit never landed: finish the stage
+                self._append({"op": "stage", "phase": "committed", "token": tok,
+                              "cred": rec["cred"]})
+                self.creds[tok] = dict(rec["cred"], status="active")
+            else:
+                # rename did not happen (or was rolled back): abort
+                self._append({"op": "stage", "phase": "aborted", "token": tok})
+                self.creds.pop(tok, None)
+        elif op == "restore":
+            target = rec["target_name"]
+            hidden = rec["hidden_name"]
+            if self._borg_archive_exists(target) and not self._borg_archive_exists(hidden):
+                self._append({"op": "restore", "phase": "committed", "token": tok,
+                              "target_name": target})
+                if tok in self.creds:
+                    self.creds[tok]["status"] = "restored"
+            else:
+                # rename did not happen: keep credential active
+                self._append({"op": "restore", "phase": "aborted", "token": tok})
+                if tok in self.creds:
+                    self.creds[tok]["status"] = "active"
+        elif op == "purge":
+            hidden = rec["hidden_name"]
+            if not self._borg_archive_exists(hidden):
+                # delete already executed
+                self._append({"op": "purge", "phase": "committed", "token": tok})
+                if tok in self.creds:
+                    self.creds[tok]["status"] = "purged"
+            else:
+                # delete never executed: credential stays active
+                self._append({"op": "purge", "phase": "aborted", "token": tok})
+                if tok in self.creds:
+                    self.creds[tok]["status"] = "active"
+
+    # ------------------------------------------------------------- borg helpers
+    def _borg_env(self):
+        env = dict(os.environ)
+        env.setdefault("BORG_RELOCATED_REPO_ACCESS_IS_OK", "yes")
+        env.setdefault("BORG_LOCK_WAIT", DEFAULT_LOCK_WAIT)
+        if "XDG_CACHE_HOME" not in env and not os.access(
+                os.path.expanduser("~/.cache"), os.W_OK):
+            env["XDG_CACHE_HOME"] = os.path.expanduser("~/.borg-cache")
+            os.makedirs(env["XDG_CACHE_HOME"], exist_ok=True)
+        return env
+
+    def _borg(self, args, check=True, capture=True):
+        cmd = ["borg", "--lock-wait", os.environ.get("BORG_LOCK_WAIT", DEFAULT_LOCK_WAIT)] + args
+        proc = subprocess.run(cmd, env=self._borg_env(),
+                              stdout=subprocess.PIPE if capture else None,
+                              stderr=subprocess.PIPE)
+        if check and proc.returncode != 0:
+            err = proc.stderr.decode(errors="replace").strip() if proc.stderr else ""
+            raise TrashError("borg command failed (%s): %s" %
+                             (" ".join(cmd), err or "unknown error"))
+        return proc
+
+    def borg_archives(self):
+        """Return list of {name, id} for every archive in the repository."""
+        proc = self._borg(["list", "--json", self.repo])
+        try:
+            data = json.loads(proc.stdout.decode())
+            return [{"name": a["name"], "id": a["id"]} for a in data.get("archives", [])]
+        except (json.JSONDecodeError, KeyError) as exc:
+            raise TrashError("could not parse borg list output: %s" % exc)
+
+    def _borg_archive_exists(self, name):
+        proc = self._borg(["list", "--json", self.repo], check=False)
+        if proc.returncode != 0:
+            raise TrashError("cannot inspect repository while recovering journal")
+        try:
+            data = json.loads(proc.stdout.decode())
+        except json.JSONDecodeError:
+            raise TrashError("cannot parse repository archives while recovering journal")
+        return any(a["name"] == name for a in data.get("archives", []))
+
+    def find_active_archive(self, name):
+        for a in self.borg_archives():
+            if a["name"] == name:
+                return a
+        return None
+
+    # ------------------------------------------------------------- credential API
+    def require_active(self, token):
+        cred = self.creds.get(token)
+        if cred is None:
+            raise TrashError("unknown credential: %s" % token)
+        if cred["status"] != "active":
+            raise TrashError("credential %s is no longer valid (status: %s)"
+                             % (token, cred["status"]))
+        hidden = cred["hidden_name"]
+        if not self._borg_archive_exists(hidden):
+            # data vanished out-of-band; the credential cannot extract anything
+            cred["status"] = "missing"
+            raise TrashError("credential %s is invalid: its archived data is no "
+                             "longer present in the repository" % token)
+        return cred
+
+    def write_stage(self, cred):
+        token = cred["token"]
+        self._append({"op": "stage", "phase": "intent", "token": token,
+                      "hidden_name": cred["hidden_name"], "cred": cred,
+                      "schema": SCHEMA_VERSION, "ts": time.time()})
+
+    def commit_stage(self, cred):
+        token = cred["token"]
+        self._append({"op": "stage", "phase": "committed", "token": token,
+                      "cred": cred})
+        self.creds[token] = dict(cred, status="active")
+
+    def abort_stage(self, token):
+        self._append({"op": "stage", "phase": "aborted", "token": token})
+        self.creds.pop(token, None)
+
+    def write_restore(self, cred, target):
+        token = cred["token"]
+        self._append({"op": "restore", "phase": "intent", "token": token,
+                      "hidden_name": cred["hidden_name"], "target_name": target,
+                      "schema": SCHEMA_VERSION, "ts": time.time()})
+
+    def commit_restore(self, token, target):
+        self._append({"op": "restore", "phase": "committed", "token": token,
+                      "target_name": target})
+        if token in self.creds:
+            self.creds[token]["status"] = "restored"
+
+    def abort_restore(self, token):
+        self._append({"op": "restore", "phase": "aborted", "token": token})
+        if token in self.creds:
+            self.creds[token]["status"] = "active"
+
+    def write_purge(self, cred):
+        token = cred["token"]
+        self._append({"op": "purge", "phase": "intent", "token": token,
+                      "hidden_name": cred["hidden_name"],
+                      "schema": SCHEMA_VERSION, "ts": time.time()})
+
+    def commit_purge(self, token):
+        self._append({"op": "purge", "phase": "committed", "token": token})
+        if token in self.creds:
+            self.creds[token]["status"] = "purged"
+
+    def abort_purge(self, token):
+        self._append({"op": "purge", "phase": "aborted", "token": token})
+        if token in self.creds:
+            self.creds[token]["status"] = "active"
+
+
+def hidden_name_for(token, original):
+    return "%s%s-%s" % (HIDDEN_PREFIX, token, original)
+
+
+def is_hidden(name):
+    return name.startswith(HIDDEN_PREFIX)
+
+
+# ---------------------------------------------------------------------- commands
+def cmd_stage(args):
+    with Journal(args.repo) as j:
+        archive = j.find_active_archive(args.archive)
+        if archive is None:
+            raise TrashError("no active archive named %r" % args.archive)
+        if is_hidden(archive["name"]):
+            raise TrashError("refusing to stage a reserved internal name")
+        token = secrets.token_hex(16)
+        hidden = hidden_name_for(token, args.archive)
+        # hidden name cannot collide: token has 128 bits of randomness, but
+        # check explicitly anyway.
+        if j.find_active_archive(hidden) is not None:
+            raise TrashError("internal name collision, please retry")
+        cred = {
+            "token": token,
+            "original_name": args.archive,
+            "hidden_name": hidden,
+            "archive_id": archive["id"],
+            "created_ts": time.time(),
+        }
+        j.write_stage(cred)
+        proc = j._borg(["rename", j.repo + "::" + args.archive, hidden], check=False)
+        if proc.returncode != 0:
+            err = proc.stderr.decode(errors="replace").strip() if proc.stderr else ""
+            j.abort_stage(token)
+            raise TrashError("staging failed and was rolled back: %s" % err)
+        # borg rename mints a new archive id; the credential must identify the
+        # instance that now exists under the hidden name (the extract snapshot).
+        renamed = j.find_active_archive(hidden)
+        if renamed is None:
+            j.abort_stage(token)
+            raise TrashError("staging failed: renamed archive vanished; rolled back")
+        cred["original_archive_id"] = cred["archive_id"]
+        cred["archive_id"] = renamed["id"]
+        j.commit_stage(cred)
+    print(token)
+    print("archive %r staged for revocable deletion." % args.archive, file=sys.stderr)
+    print("credential token (save it): %s" % token, file=sys.stderr)
+    return 0
+
+
+def cmd_restore(args):
+    with Journal(args.repo) as j:
+        cred = j.require_active(args.token)
+        target = args.newname
+        if is_hidden(target):
+            raise TrashError("target name must not use the reserved %r prefix"
+                             % HIDDEN_PREFIX)
+        if j.find_active_archive(target) is not None:
+            raise TrashError("target name %r is already in use; nothing was "
+                             "changed (archive and credential untouched)" % target)
+        j.write_restore(cred, target)
+        proc = j._borg(["rename", j.repo + "::" + cred["hidden_name"], target],
+                       check=False)
+        if proc.returncode != 0:
+            err = proc.stderr.decode(errors="replace").strip() if proc.stderr else ""
+            # most likely a racing backup took the name between check and rename
+            if j.find_active_archive(target) is not None:
+                j.abort_restore(args.token)
+                raise TrashError("target name %r is already in use; nothing was "
+                                 "changed (archive and credential untouched)" % target)
+            j.abort_restore(args.token)
+            raise TrashError("restore failed and was rolled back: %s" % err)
+        j.commit_restore(args.token, target)
+    print("credential %s restored as %r; credential is now invalid."
+          % (args.token, target), file=sys.stderr)
+    return 0
+
+
+def cmd_purge(args):
+    with Journal(args.repo) as j:
+        cred = j.require_active(args.token)
+        j.write_purge(cred)
+        proc = j._borg(["delete", j.repo + "::" + cred["hidden_name"]], check=False)
+        if proc.returncode != 0:
+            err = proc.stderr.decode(errors="replace").strip() if proc.stderr else ""
+            j.abort_purge(args.token)
+            raise TrashError("purge failed and was rolled back: %s" % err)
+        j.commit_purge(args.token)
+    print("credential %s purged; credential is now invalid. Run 'borg-trash "
+          "compact' (or borg compact) to free the space." % args.token,
+          file=sys.stderr)
+    if args.compact:
+        return cmd_compact(argparse.Namespace(repo=args.repo, threshold=None))
+    return 0
+
+
+def cmd_extract(args):
+    """Extract by credential token (or, with --name, a normal archive name).
+
+    The archive id is resolved *before* the extract starts; Borg then pins that
+    exact archive for the whole read, so concurrent changes cannot alter the
+    snapshot this transaction outputs.
+    """
+    j = Journal(args.repo)
+    # Shared journal lock: multiple extracts run at once, but no credential
+    # mutation (purge/restore/stage) can run while an extract is in flight.
+    # The lock is held until the borg extract subprocess fully finishes, so a
+    # credential validated here stays valid for the whole transaction.
+    j.open_lock(shared=True)
+    rc = 1
+    try:
+        j.replay()
+        if args.name:
+            if is_hidden(args.name):
+                raise TrashError("refusing direct access to reserved internal "
+                                 "name; use a credential token")
+            archive = j.find_active_archive(args.name)
+            if archive is None:
+                raise TrashError("no active archive named %r" % args.name)
+            location = j.repo + "::" + args.name
+        else:
+            if not args.token:
+                raise TrashError("either TOKEN or --name is required")
+            cred = j.require_active(args.token)
+            archive = j.find_active_archive(cred["hidden_name"])
+            if archive is None:
+                raise TrashError("credential %s invalid: archived data missing"
+                                 % args.token)
+            if archive["id"] != cred["archive_id"]:
+                raise TrashError("credential %s does not match the archived "
+                                 "instance; refusing extraction" % args.token)
+            location = j.repo + "::" + cred["hidden_name"]
+
+        cmd = ["borg", "extract", location] + args.borg_args
+        proc = subprocess.run(cmd, env=j._borg_env())
+        rc = proc.returncode
+        if rc != 0:
+            raise TrashError("extract failed (borg rc=%d)" % rc)
+    finally:
+        j.close()
+    return 0
+
+
+def cmd_list(args):
+    j = Journal(args.repo)
+    j.open_lock(shared=True)
+    try:
+        j.replay()
+        archives = j.borg_archives()
+        normal = [a for a in archives if not is_hidden(a["name"])]
+        hidden = {a["name"]: a for a in archives if is_hidden(a["name"])}
+        if args.json:
+            out = {"archives": normal, "credentials": []}
+            for tok, cred in sorted(j.creds.items()):
+                entry = dict(cred)
+                if entry["status"] == "active" and entry["hidden_name"] not in hidden:
+                    entry["status"] = "missing"
+                out["credentials"].append(entry)
+            print(json.dumps(out, indent=2, sort_keys=True))
+            return 0
+        print("Active archives (normal listing):")
+        if normal:
+            for a in normal:
+                print("  %s [%s]" % (a["name"], a["id"]))
+        else:
+            print("  (none)")
+        print()
+        print("Credentials:")
+        if not j.creds:
+            print("  (none)")
+        for tok, cred in sorted(j.creds.items()):
+            status = cred["status"]
+            if status == "active" and cred["hidden_name"] not in hidden:
+                status = "missing"
+            print("  %s  status=%s  original=%r  hidden=%s  archive_id=%s"
+                  % (tok, status, cred["original_name"], cred["hidden_name"],
+                     cred["archive_id"]))
+        return 0
+    finally:
+        j.close()
+
+
+def cmd_compact(args):
+    # replay first so a crashed credential change is healed before a compaction
+    with Journal(args.repo) as j:
+        pass
+    env = dict(os.environ)
+    env.setdefault("BORG_RELOCATED_REPO_ACCESS_IS_OK", "yes")
+    cmd = ["borg", "compact", "--cleanup-commits"]
+    if args.threshold is not None:
+        cmd += ["--threshold", str(args.threshold)]
+    cmd.append(args.repo)
+    proc = subprocess.run(cmd, env=env)
+    if proc.returncode != 0:
+        raise TrashError("borg compact failed (rc=%d)" % proc.returncode)
+    return 0
+
+
+def cmd_usage(args):
+    """Report allocated disk space, counting hard links once (like du)."""
+    j = Journal(args.repo)
+    j.open_lock(shared=True)
+    try:
+        j.replay()
+        archives = j.borg_archives()
+        active_creds = [c for c in j.creds.values() if c["status"] == "active"
+                        and any(a["name"] == c["hidden_name"] for a in archives)]
+        state_dir = j.meta_dir
+    finally:
+        j.close()
+    total = _disk_usage(args.repo)
+    meta = _disk_usage(state_dir)
+    if args.json:
+        print(json.dumps({
+            "repository": os.path.abspath(args.repo),
+            "total_allocated_bytes": total,
+            "trash_state_dir": state_dir,
+            "trash_metadata_bytes": meta,
+            "active_credentials": len(active_creds),
+        }, indent=2, sort_keys=True))
+    else:
+        print("repository:                 %s" % os.path.abspath(args.repo))
+        print("total allocated (bytes):    %d (%.2f MiB)" % (total, total / 1048576))
+        print("trash state dir:            %s" % state_dir)
+        print("trash metadata (bytes):     %d (%.4f MiB)" % (meta, meta / 1048576))
+        print("active credentials:         %d" % len(active_creds))
+    return 0
+
+
+def _disk_usage(path):
+    """Sum actual disk blocks; multiple hard links to one object count once."""
+    if not os.path.exists(path):
+        return 0
+    total = 0
+    seen = set()
+    for root, dirs, files in os.walk(path):
+        st = os.lstat(root)
+        total += st.st_blocks * 512
+        for name in files:
+            fp = os.path.join(root, name)
+            try:
+                fst = os.lstat(fp)
+            except FileNotFoundError:
+                continue
+            key = (fst.st_dev, fst.st_ino)
+            if key in seen:
+                continue
+            seen.add(key)
+            total += fst.st_blocks * 512
+    return total
+
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="borg-trash",
+        description="Revocable deletion for local Borg (repokey) repositories.")
+    p.add_argument("--repo", required=True, help="path to the local Borg repository")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("stage", help="soft-delete an active archive; prints a token")
+    s.add_argument("archive")
+    s.set_defaults(func=cmd_stage)
+
+    s = sub.add_parser("restore", help="restore a staged archive to a free name")
+    s.add_argument("token")
+    s.add_argument("newname")
+    s.set_defaults(func=cmd_restore)
+
+    s = sub.add_parser("purge", help="confirm permanent deletion of a staged archive")
+    s.add_argument("token")
+    s.add_argument("--compact", action="store_true",
+                   help="run compaction immediately afterwards to free space")
+    s.set_defaults(func=cmd_purge)
+
+    s = sub.add_parser("extract", help="extract a staged archive by credential")
+    s.add_argument("token", nargs="?", default=None)
+    s.add_argument("--name", help="extract a normal (active) archive by name instead")
+    s.add_argument("borg_args", nargs=argparse.REMAINDER,
+                   help="extra arguments passed through to 'borg extract' (use -- "
+                        "before paths/flags)")
+    s.set_defaults(func=cmd_extract)
+
+    s = sub.add_parser("list", help="list active archives and credentials")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_list)
+
+    s = sub.add_parser("compact", help="replay journal and compact the repository")
+    s.add_argument("--threshold", type=int, default=None,
+                   help="minimum saved-space percent (0..100; default: borg's 10)")
+    s.set_defaults(func=cmd_compact)
+
+    s = sub.add_parser("usage", help="show allocated disk space (hard links counted once)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_usage)
+    return p
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    # argparse REMAINDER keeps a leading "--"; drop it for passthrough
+    if getattr(args, "borg_args", None) and args.borg_args[:1] == ["--"]:
+        args.borg_args = args.borg_args[1:]
+    try:
+        return args.func(args)
+    except TrashError as exc:
+        print("borg-trash: error: %s" % exc, file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("borg-trash: interrupted", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
