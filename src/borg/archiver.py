@@ -2031,6 +2031,67 @@ class Archiver:
               % (task['id'], task['state']))
 
     @with_repository(manifest=False)
+    def do_catalog(self, args, repository):
+        """read the resumable catalog commit log"""
+        from .catalog import (Catalog, CatalogReader, catalog_archives_at,
+                              latest_sequence, BadCursor)
+        from .remote import RemoteRepository
+        if isinstance(repository, RemoteRepository):
+            raise Error('borg catalog is only supported for local repositories.')
+        if args.start is not None and args.start < 0:
+            raise CommandError('--after must be a non-negative catalog position')
+
+        if args.gc:
+            removed = Catalog(repository).gc()
+            print(json.dumps({'garbage_collected_frames': removed}))
+            return
+        if args.position:
+            print(latest_sequence(repository.path))
+            return
+        if args.archives_at is not None:
+            try:
+                mapping = catalog_archives_at(repository.path, args.archives_at)
+            except BadCursor as e:
+                raise CommandError(str(e))
+            for name in sorted(mapping):
+                print('%s %s' % (bin_to_hex(mapping[name]),
+                                 name.decode('utf-8', 'surrogateescape')))
+            return
+
+        # A read transaction fixes its high-water mark at open time: no batch
+        # committed afterwards can enter this read, and a catalog lease keeps
+        # the frames of the window reachable until the reader closes.
+        try:
+            reader = CatalogReader(repository.path, after_sequence=args.start or 0)
+        except BadCursor as e:
+            raise CommandError(str(e))
+        try:
+            batches, next_cursor = reader.read_page(max_batches=args.limit)
+            high_water = reader.high_water
+        finally:
+            reader.close()
+        record = {
+            'repository': repository.path,
+            'after': args.start or 0,
+            'next': next_cursor,
+            'high_water': high_water,
+            'exhausted': next_cursor >= high_water,
+            'batches': [
+                {
+                    'sequence': batch['sequence'],
+                    'transaction_id': batch['transaction_id'],
+                    'added': [{'name': name, 'id': aid}
+                              for name, aid in batch['added']],
+                    'removed': [{'name': name, 'id': aid}
+                                for name, aid in batch['removed']],
+                }
+                for batch in batches
+            ],
+        }
+        sys.stdout.write(json.dumps(record, cls=BorgJsonEncoder))
+        sys.stdout.write('\n')
+
+    @with_repository(manifest=False)
     def do_compact(self, args, repository):
         """compact segment files in the repository"""
         if getattr(args, 'online', False):
@@ -3651,6 +3712,56 @@ class Archiver:
                                type=int, default=1,
                                help='maximum number of segments reclaimed per online '
                                     'micro-transaction (default: 1, keeps lock hold time short)')
+
+        # borg catalog ... (resumable catalog commit log)
+        catalog_epilog = process_epilog("""
+        The catalog is an append-only audit log of the *visible directory
+        changes* of a local repository: one immutable batch per repository
+        commit that changed the set of archives, listing the archive names and
+        archive ids it added and removed, in repository commit order. Storage
+        changes from compaction (offline or ``--online``) never appear.
+
+        Reading is resumable and snapshot isolated. A read transaction fixes
+        its high-water mark to the newest committed batch at open time, so a
+        reader that pages slowly never sees later commits. The position to
+        resume from is returned as ``next``; pass it via ``--after`` to a later
+        invocation. Use ``--position`` to learn the current start position
+        (newest batch sequence, 0 on an empty log) and ``--archives-at N`` to
+        obtain the archive name/id listing committed at position N, which is
+        the same listing a reader paging through batch N observes.
+
+        A batch is never split across pages (``--limit`` bounds the number of
+        batches, not the size of one). A same-name delete followed by a recreate
+        shows both a removal of the old id and an addition of the new id.
+        Catalog readers hold catalog leases only, never repository data
+        leases, so online reclamation can return the space of deleted archives
+        while slow audits are still paging.
+        """)
+        subparser = subparsers.add_parser('catalog', parents=[common_parser], add_help=False,
+                                          description=self.do_catalog.__doc__,
+                                          epilog=catalog_epilog,
+                                          formatter_class=argparse.RawDescriptionHelpFormatter,
+                                          help='read the resumable catalog commit log')
+        subparser.set_defaults(func=self.do_catalog)
+        subparser.add_argument('location', metavar='REPOSITORY', nargs='?', default='',
+                               type=location_validator(archive=False),
+                               help='repository whose catalog log is read')
+        subparser.add_argument('--after', dest='start', type=int, default=None,
+                               metavar='POSITION',
+                               help='resume position (the "next" value of a previous read); '
+                                    'omit or use 0 to start at the beginning')
+        subparser.add_argument('--limit', dest='limit', type=int, default=None,
+                               metavar='N',
+                               help='return at most N whole batches per page')
+        subparser.add_argument('--position', dest='position', action='store_true',
+                               help='only print the current start position (newest batch sequence)')
+        subparser.add_argument('--archives-at', dest='archives_at', type=int, default=None,
+                               metavar='POSITION',
+                               help='print the committed archive name/id listing at POSITION')
+        subparser.add_argument('--gc', dest='gc', action='store_true',
+                               help='garbage collect catalog frames every alive reader has '
+                                    'paged past (no-op without an active reader; never touches '
+                                    'repository data)')
 
         # borg copy ... (batched cross-repository archive copy)
         copy_epilog = process_epilog("""

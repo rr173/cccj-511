@@ -205,6 +205,14 @@ class Repository:
         # Optional distinct lock identity, used by tests to simulate multiple
         # independent processes against the same repository.
         self.lock_id = lock_id
+        # Resumable catalog commit log. ``catalog_pending`` carries the
+        # (old_archives, new_archives) manifest diff of the current write
+        # transaction, staged by Manifest.write() and consumed by commit().
+        from .catalog import Catalog
+        self.catalog = Catalog(self)
+        self.catalog_pending = None
+        self._catalog_txn_initialized = False
+        self._catalog_committed = False
 
     def __del__(self):
         if self.lock:
@@ -535,6 +543,16 @@ class Repository:
             if segment is not None and self.io.get_segment_magic(segment) == ATTIC_MAGIC:
                 self.close()
                 raise self.AtticRepository(path)
+        # The repository's own open/replay protocol has already made the
+        # segment history match the last durable commit by now. Discard any
+        # catalog frames left behind by a transaction that never committed, so
+        # the catalog and the directory describe the same commit history.
+        # Read-only opens (no lock taken, e.g. --bypass-lock on a read-only
+        # repository) must not write anything; their catalog view is read
+        # directly and never needs recovery.
+        committed_transaction_id = self.io.get_segments_transaction_id()
+        if committed_transaction_id is not None and self.lock is not None:
+            self.catalog.reconcile(committed_transaction_id)
 
     def close(self):
         if self.reader_lease is not None:
@@ -563,6 +581,20 @@ class Repository:
             raise exception
         self.check_free_space()
         self.log_storage_quota()
+        # Append the catalog frame *before* the repository commit marker is
+        # written. A crash between the two leaves a frame whose transaction id
+        # has no durable commit; Repository.open()->Catalog.reconcile() removes
+        # it. The reverse ordering would allow a durable commit without its
+        # catalog record, which must not happen. Storage-only transactions
+        # (e.g. every online compaction micro-transaction) stage no manifest
+        # diff and therefore produce no frame.
+        if self.catalog_pending is not None:
+            transaction_id = self.io.get_segments_transaction_id()
+            # the new commit gets the next segment number
+            next_transaction_id = (transaction_id or 0) + 1
+            old_archives, new_archives = self.catalog_pending
+            self.catalog.record_manifest_commit(
+                old_archives, new_archives, next_transaction_id)
         segment = self.io.write_commit()
         self.segments.setdefault(segment, 0)
         self.compact[segment] += LoggedIO.header_fmt.size
@@ -580,6 +612,11 @@ class Repository:
             else:
                 self.compact_segments(threshold, only_segments=only_segments)
         self.write_index()
+        # The catalog frame (if any) is now part of a durable committed
+        # transaction; the rollback() below only resets in-memory transaction
+        # state and must not discard the frame. A real abort path never reaches
+        # this flag.
+        self._catalog_committed = True
         self.rollback()
 
     def _read_integrity(self, transaction_id, key):
@@ -685,6 +722,14 @@ class Repository:
                 for segment in list(shadowed_segments):
                     if segment > transaction_id:
                         shadowed_segments.remove(segment)
+
+        # The catalog side of a write transaction is initialized lazily by
+        # stage_catalog_commit(): read-only opens (e.g. --bypass-lock on a
+        # read-only repository) never stage a manifest diff and therefore must
+        # never create or write anything inside the repository.
+        self.catalog_pending = None
+        self._catalog_txn_initialized = False
+        self._catalog_committed = False
 
     def write_index(self):
         def flush_and_sync(fd):
@@ -1220,11 +1265,41 @@ class Repository:
     def _rollback(self, *, cleanup):
         """
         """
+        # Drop catalog frames produced by this transaction only when it is
+        # genuinely aborted. After a successful commit(), rollback() is reused
+        # merely to reset in-memory transaction state; the frame then belongs
+        # to durable history and must survive.
+        if self._catalog_txn_initialized and not self._catalog_committed:
+            self.catalog.discard_transaction()
+        if self._catalog_txn_initialized:
+            self.catalog_pending = None
+            self._catalog_txn_initialized = False
+            self._catalog_committed = False
         if cleanup:
             self.io.cleanup(self.io.get_segments_transaction_id())
         self.index = None
         self._active_txn = False
         self.transaction_doomed = None
+
+    def stage_catalog_commit(self, old_archives, new_archives):
+        """
+        Stage the manifest archive mapping of this transaction for the catalog.
+        Called by :meth:`borg.helpers.manifest.Manifest.write` with the
+        archive mapping seen when the manifest was loaded (``old_archives``)
+        and the mapping written now (``new_archives``); both map encoded
+        archive names (bytes) to archive ids (bytes). The actual immutable
+        catalog frame is appended inside :meth:`commit`, before the
+        repository commit marker.
+        """
+        if not self._active_txn:
+            self.prepare_txn(self.get_transaction_id())
+        if not self._catalog_txn_initialized:
+            # lazily start the catalog side; this is the first actual write of
+            # the transaction, so read-only transactions never reach it
+            self.catalog.begin_transaction()
+            self._catalog_txn_initialized = True
+            self._catalog_committed = False
+        self.catalog_pending = (dict(old_archives), dict(new_archives))
 
     def rollback(self):
         # note: when used in remote mode, this is time limited, see RemoteRepository.shutdown_time.

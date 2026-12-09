@@ -168,6 +168,9 @@ class Manifest:
         self.item_keys = frozenset(item_keys) if item_keys is not None else ITEM_KEYS
         self.tam_verified = False
         self.timestamp = None
+        # committed archive mapping (encoded name -> archive id) as seen at
+        # Manifest.load(); an empty mapping for newly created repositories
+        self._catalog_old_raw = {}
 
     @property
     def id_str(self):
@@ -196,6 +199,9 @@ class Manifest:
         if m.get('version') not in (1, 2):
             raise ValueError('Invalid manifest version')
         manifest.archives.set_raw_dict(m.archives)
+        # remember the committed archive mapping so write() can stage the
+        # catalog diff that goes with this manifest change
+        manifest._catalog_old_raw = dict(manifest.archives.get_raw_dict())
         manifest.timestamp = m.get('timestamp')
         manifest.config = m.config
         # valid item keys are whatever is known in the repo or every key we know
@@ -265,3 +271,11 @@ class Manifest:
         data = self.key.pack_and_authenticate_metadata(manifest.as_dict())
         self.id = self.key.id_hash(data)
         self.repository.put(self.MANIFEST_ID, self.key.encrypt(data))
+        # Stage the directory change of this transaction. The immutable
+        # catalog frame itself is written by Repository.commit() before its
+        # commit marker, and discarded again if the transaction is rolled back.
+        # Diffs are computed on archive ids, so a same-name delete followed by a
+        # recreate yields both a removal (old id) and an addition (new id).
+        stage = getattr(self.repository, 'stage_catalog_commit', None)
+        if stage is not None:
+            stage(self._catalog_old_raw, self.archives.get_raw_dict())
