@@ -1899,6 +1899,133 @@ class Archiver:
             # see issue #1867.
             repository.commit(compact=False)
 
+    # -- borg copy ... (batched cross-repository archive copy) -------------
+
+    def _copy_store(self, args):
+        from .batchcopy import TaskStore
+        destination = args.destination if hasattr(args, 'destination') else args.location.path
+        if getattr(args, 'task_dir', None):
+            return TaskStore(args.task_dir)
+        return TaskStore.for_repository(destination.path)
+
+    @staticmethod
+    def _copy_env_passphrase(prefix):
+        """Return the passphrase env override for a specific repo role, if set."""
+        name = '%s_PASSPHRASE' % prefix
+        return os.environ[name] if name in os.environ else None
+
+    @contextmanager
+    def _copy_passphrases(self, source_pw, dest_pw):
+        """
+        Temporarily point BORG_PASSPHRASE at the right repository while each
+        one is opened. Role-specific variables win; otherwise the common
+        BORG_PASSPHRASE (or an interactive prompt) is used.
+        """
+        old_pw = os.environ.get('BORG_PASSPHRASE')
+        try:
+            yield
+        finally:
+            if old_pw is None:
+                os.environ.pop('BORG_PASSPHRASE', None)
+            else:
+                os.environ['BORG_PASSPHRASE'] = old_pw
+
+    def do_copy_register(self, args):
+        """register a batch of archives for copying to another repository"""
+        store = self._copy_store(args)
+        task = self._register_with_passphrases(args, store)
+        if args.log_json:
+            json_print({'task_id': task['id'], 'state': task['state'],
+                        'archives': [a['name'] for a in task['archives']]})
+        else:
+            print('Registered copy task %s with %d archive(s): %s' % (
+                task['id'], len(task['archives']),
+                ', '.join(a['name'] for a in task['archives'])))
+            print('Run "borg copy run %s %s %s" to publish the batch.' % (
+                args.source.path, args.destination.path, task['id']))
+
+    def _register_with_passphrases(self, args, store):
+        from .batchcopy import BatchCopier
+        src_pw = self._copy_env_passphrase('BORG_COPY_SOURCE')
+        dst_pw = self._copy_env_passphrase('BORG_COPY_DESTINATION')
+        copier = BatchCopier(args.source.path, args.destination.path, lock_wait=self.lock_wait)
+        with copier, self._copy_passphrases(src_pw, dst_pw):
+            if src_pw is not None:
+                os.environ['BORG_PASSPHRASE'] = src_pw
+            copier.open_source(exclusive=False)
+            if dst_pw is not None:
+                os.environ['BORG_PASSPHRASE'] = dst_pw
+            # exclusive: encrypting staged objects reserves AES nonces in
+            # the destination repository (see crypto/nonces.py).
+            copier.open_destination(exclusive=True)
+            return copier.register(args.archives, store)
+
+    def do_copy_run(self, args):
+        """run (or retry) a registered copy task and publish the whole batch"""
+        from .batchcopy import BatchCopier, ArchiveConflict
+        store = self._copy_store(args)
+        task = store.load(args.task_id)
+        dst_pw = self._copy_env_passphrase('BORG_COPY_DESTINATION')
+        copier = BatchCopier(task['source_repository'], task['destination_repository'],
+                             lock_wait=self.lock_wait)
+        with copier, self._copy_passphrases(None, dst_pw):
+            if dst_pw is not None:
+                os.environ['BORG_PASSPHRASE'] = dst_pw
+            copier.open_destination(exclusive=True)
+            task, status = copier.execute(task, store)
+        if status == 'conflict':
+            raise ArchiveConflict(', '.join(a['name'] for a in task['archives']))
+        if args.log_json:
+            json_print({'task_id': task['id'], 'state': task['state'], 'status': status,
+                        'archives': [a['name'] for a in task['archives']]})
+            return
+        if status == 'already-completed':
+            print('Copy task %s was already completed; no archives were created or overwritten.'
+                  % task['id'])
+        else:
+            print('Copy task %s completed. Published archive(s): %s' % (
+                task['id'], ', '.join(a['name'] for a in task['archives'])))
+
+    def do_copy_list(self, args):
+        """list registered copy tasks for a destination repository"""
+        store = self._copy_store(args)
+        tasks = store.list_tasks()
+        if args.log_json:
+            json_print(tasks)
+            return
+        if not tasks:
+            print('No copy tasks found in %s' % store.base_dir)
+            return
+        for task in tasks:
+            names = ', '.join(a['name'] for a in task['archives'])
+            print('%s  %-11s  %s' % (task['id'], task['state'], names))
+
+    def do_copy_info(self, args):
+        """show details of a registered copy task"""
+        store = self._copy_store(args)
+        task = store.load(args.task_id)
+        if args.log_json:
+            json_print(task)
+            return
+        for key in ('id', 'state', 'created', 'updated', 'completed', 'attempts',
+                    'source_repository', 'source_repository_id', 'source_manifest_id',
+                    'destination_repository', 'destination_repository_id', 'last_error'):
+            if key in task and task[key] is not None:
+                print('%-24s %s' % (key + ':', task[key]))
+        print('archives:')
+        for entry in task['archives']:
+            print('  - %-30s source id %s  dest id %s' % (
+                entry['name'], entry['source_archive_id'],
+                entry.get('dest_archive_id')))
+
+    def do_copy_delete(self, args):
+        """remove a copy task document (staged objects shared by other tasks are kept)"""
+        store = self._copy_store(args)
+        task = store.load(args.task_id)
+        os.unlink(store.task_path(args.task_id))
+        print('Deleted copy task %s (state was %s). Staged objects were not removed.'
+              % (task['id'], task['state']))
+
     @with_repository(manifest=False, exclusive=True)
     def do_compact(self, args, repository):
         """compact segment files in the repository"""
@@ -3460,6 +3587,146 @@ class Archiver:
         subparser.add_argument('--threshold', metavar='PERCENT', dest='threshold',
                                type=int, default=10,
                                help='set minimum threshold for saved space in PERCENT (Default: 10)')
+
+        # borg copy ... (batched cross-repository archive copy)
+        copy_epilog = process_epilog("""
+        Copy whole archives from one local repository to another independently
+        initialized local repository, as an atomic batch with durable task
+        tracking.
+
+        The two repositories may use different keys (they normally do): every
+        archive object is decrypted with the source key, re-identified and
+        re-encrypted with the destination key, and all internal chunk id
+        references are rewritten. The copied archives keep their original
+        names, timestamps, comments, file paths, contents, permissions,
+        nanosecond mtimes, user extended attributes, hard link relations and
+        symlink targets.
+
+        ``borg copy register`` snapshots the named archives at the source
+        repository's currently committed version into a staging area next to
+        the destination repository (``<DEST>/copy-tasks``) and prints a task
+        id. Registration does not publish anything in the destination.
+
+        ``borg copy run`` publishes the staged batch with a single destination
+        repository transaction: normal users of the destination see either the
+        old archive list or the complete new list, never a partial one. It is
+        idempotent and is also the retry command: a task already completed
+        reports completion without creating or overwriting anything; a task
+        interrupted by a crash resumes from the staging area and still
+        delivers the exact data selected at registration time, even if the
+        source repository has since been compacted.
+
+        If the destination already contains an archive with one of the batch
+        names, the whole batch is rejected (``conflict``) and the destination
+        archive list stays unchanged.
+
+        Passphrases: by default ``BORG_PASSPHRASE`` is used for both
+        repositories. If they differ, set ``BORG_COPY_SOURCE_PASSPHRASE``
+        and/or ``BORG_COPY_DESTINATION_PASSPHRASE``.
+        """)
+        subparser = subparsers.add_parser('copy', parents=[mid_common_parser], add_help=False,
+                                          description='batch-copy archives between local repositories',
+                                          epilog=copy_epilog,
+                                          formatter_class=argparse.RawDescriptionHelpFormatter,
+                                          help='register, run and inspect batched archive copy tasks')
+        copy_parsers = subparser.add_subparsers(title='required arguments', metavar='<command>')
+        subparser.set_defaults(fallback_func=functools.partial(self.do_subcommand_help, subparser))
+
+        copy_register_epilog = process_epilog("""
+        Register a batch of active archive names for copying. The archives are
+        snapshotted from the source repository's committed state at the moment
+        of registration; later backups, deletions or compaction of the source
+        do not change what this task will deliver.
+        """)
+        subparser = copy_parsers.add_parser('register', parents=[common_parser], add_help=False,
+                                            description=self.do_copy_register.__doc__,
+                                            epilog=copy_register_epilog,
+                                            formatter_class=argparse.RawDescriptionHelpFormatter,
+                                            help='register a copy batch and get a task id')
+        subparser.set_defaults(func=self.do_copy_register)
+        subparser.add_argument('source', metavar='SOURCE_REPOSITORY',
+                               type=location_validator(archive=False),
+                               help='local repository to copy archives from')
+        subparser.add_argument('destination', metavar='DESTINATION_REPOSITORY',
+                               type=location_validator(archive=False),
+                               help='local repository the batch will be published into')
+        subparser.add_argument('archives', metavar='ARCHIVE', nargs='+',
+                               type=archivename_validator(),
+                               help='active archive name(s) in the source repository')
+        subparser.add_argument('--task-dir', dest='task_dir', default=None,
+                               help='override the task store location '
+                                    '(default: <DESTINATION_REPOSITORY>/copy-tasks)')
+
+        copy_run_epilog = process_epilog("""
+        Publish a registered batch into the destination repository. The same
+        command is used to retry after a failure or a process crash: it never
+        creates duplicate or partial archives. An already completed task is
+        reported as such without touching the destination archive list.
+        """)
+        subparser = copy_parsers.add_parser('run', parents=[common_parser], add_help=False,
+                                            description=self.do_copy_run.__doc__,
+                                            epilog=copy_run_epilog,
+                                            formatter_class=argparse.RawDescriptionHelpFormatter,
+                                            help='run or retry a registered copy task')
+        subparser.set_defaults(func=self.do_copy_run)
+        subparser.add_argument('source', metavar='SOURCE_REPOSITORY',
+                               type=location_validator(archive=False),
+                               help='source repository recorded in the task (for identification)')
+        subparser.add_argument('destination', metavar='DESTINATION_REPOSITORY',
+                               type=location_validator(archive=False),
+                               help='destination repository holding the task store')
+        subparser.add_argument('task_id', metavar='TASK_ID', type=str,
+                               help='task id printed by "borg copy register"')
+        subparser.add_argument('--task-dir', dest='task_dir', default=None,
+                               help='override the task store location '
+                                    '(default: <DESTINATION_REPOSITORY>/copy-tasks)')
+
+        subparser = copy_parsers.add_parser('list', parents=[common_parser], add_help=False,
+                                            description=self.do_copy_list.__doc__,
+                                            epilog=process_epilog(
+                                                'List all copy tasks registered for a destination repository.'),
+                                            formatter_class=argparse.RawDescriptionHelpFormatter,
+                                            help='list registered copy tasks')
+        subparser.set_defaults(func=self.do_copy_list)
+        subparser.add_argument('destination', metavar='DESTINATION_REPOSITORY',
+                               type=location_validator(archive=False),
+                               help='destination repository holding the task store')
+        subparser.add_argument('--task-dir', dest='task_dir', default=None,
+                               help='override the task store location '
+                                    '(default: <DESTINATION_REPOSITORY>/copy-tasks)')
+
+        subparser = copy_parsers.add_parser('info', parents=[common_parser], add_help=False,
+                                            description=self.do_copy_info.__doc__,
+                                            epilog=process_epilog(
+                                                'Show the full task document of one registered copy task.'),
+                                            formatter_class=argparse.RawDescriptionHelpFormatter,
+                                            help='show details of a copy task')
+        subparser.set_defaults(func=self.do_copy_info)
+        subparser.add_argument('destination', metavar='DESTINATION_REPOSITORY',
+                               type=location_validator(archive=False),
+                               help='destination repository holding the task store')
+        subparser.add_argument('task_id', metavar='TASK_ID', type=str,
+                               help='task id printed by "borg copy register"')
+        subparser.add_argument('--task-dir', dest='task_dir', default=None,
+                               help='override the task store location '
+                                    '(default: <DESTINATION_REPOSITORY>/copy-tasks)')
+
+        subparser = copy_parsers.add_parser('delete', parents=[common_parser], add_help=False,
+                                            description=self.do_copy_delete.__doc__,
+                                            epilog=process_epilog(
+                                                'Delete a copy task document. Staged objects are kept because '
+                                                'they may be shared with other tasks.'),
+                                            formatter_class=argparse.RawDescriptionHelpFormatter,
+                                            help='delete a copy task document')
+        subparser.set_defaults(func=self.do_copy_delete)
+        subparser.add_argument('destination', metavar='DESTINATION_REPOSITORY',
+                               type=location_validator(archive=False),
+                               help='destination repository holding the task store')
+        subparser.add_argument('task_id', metavar='TASK_ID', type=str,
+                               help='task id to delete')
+        subparser.add_argument('--task-dir', dest='task_dir', default=None,
+                               help='override the task store location '
+                                    '(default: <DESTINATION_REPOSITORY>/copy-tasks)')
 
         # borg config
         config_epilog = process_epilog("""

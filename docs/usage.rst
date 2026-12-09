@@ -46,6 +46,7 @@ Usage
    usage/delete
    usage/prune
    usage/compact
+   usage/copy
    usage/info
    usage/version
    usage/mount
