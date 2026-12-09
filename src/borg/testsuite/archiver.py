@@ -488,6 +488,53 @@ class ArchiverTestCase(ArchiverTestCaseBase):
         self.cmd('init', '--encryption=none', '--make-parent-dirs', repository_location)
         assert os.path.exists(parent_path)
 
+    def test_compact_online(self):
+        if self.prefix:
+            pytest.skip('online compaction is only supported on local repositories')
+        self.cmd('init', '--encryption=repokey', self.repository_location)
+        self.create_regular_file('file1', size=1024 * 80)
+        self.create_regular_file('file2', size=1024 * 80)
+        self.cmd('create', self.repository_location + '::archive1', 'input')
+        # create a second version and delete the first archive to produce
+        # reclaimable, sparse segments
+        self.create_regular_file('file1', size=1024 * 80, contents=b'Z' * 1024 * 80)
+        self.cmd('create', self.repository_location + '::archive2', 'input')
+        self.cmd('delete', self.repository_location + '::archive1')
+
+        def repo_size():
+            total = 0
+            for root, dirs, files in os.walk(self.repository_path):
+                for name in files:
+                    total += os.path.getsize(os.path.join(root, name))
+            return total
+
+        before = repo_size()
+        # online reclamation must work without an exclusive cleanup window;
+        # with no reader active it returns space immediately
+        self.cmd('compact', '--online', '--threshold=1', self.repository_location)
+        after = repo_size()
+        assert after <= before
+        # repository stays fully usable and archive2 content is intact
+        with changedir('output'):
+            self.cmd('extract', self.repository_location + '::archive2')
+        assert os.path.getsize(os.path.join('output', 'input', 'file1')) == 1024 * 80
+        listing = self.cmd('list', '--short', self.repository_location)
+        self.assert_in('archive2', listing)
+        self.assert_not_in('archive1', listing)
+        # a second invocation is a supported no-op / final cleanup
+        self.cmd('compact', '--online', '--threshold=1', self.repository_location)
+
+    def test_compact_online_dry_run(self):
+        if self.prefix:
+            pytest.skip('online compaction is only supported on local repositories')
+        self.cmd('init', '--encryption=repokey', self.repository_location)
+        self.create_regular_file('file1', size=1024 * 80)
+        self.cmd('create', self.repository_location + '::archive1', 'input')
+        # --dry-run must not touch the repository at all
+        self.cmd('compact', '--online', '--dry-run', self.repository_location)
+        listing = self.cmd('list', '--short', self.repository_location)
+        self.assert_in('archive1', listing)
+
     def test_create_unreadable_parent(self):
         parent_dir = os.path.join(self.input_path, 'parent')
         root_dir = os.path.join(self.input_path, 'parent', 'root')

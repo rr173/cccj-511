@@ -199,6 +199,64 @@ This has some notable consequences:
 
 You can manually run compaction by invoking the ``borg compact`` command.
 
+.. _online_compaction:
+
+Online compaction (no cleanup window required)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A normal ``borg compact`` needs an exclusive repository lock for its whole
+runtime and removes obsolete segment files as soon as their still-live data
+has been copied away. On a repository that is in permanent use this is often
+impossible: a long running extract (for example one whose output pipe is
+paused) holds a shared lock, and other backups cannot commit while the
+exclusive lock is held.
+
+``borg compact --online`` reclaims space without requiring such a cleanup
+window. It is supported for local repositories and keeps the usual on-disk
+repository format.
+
+How it works:
+
+- Every read-only repository user (extract, list, info, mount, ...) registers
+  a *reader lease* that records the repository state it is reading. Reads use
+  that snapshot, so an extract always restores the exact bytes of the archive
+  version it opened, even if that archive is deleted and recreated under the
+  same name while it is running.
+- Reclamation runs as a sequence of small transactions. Each one briefly takes
+  an exclusive lock that serializes against other writers, but it never waits
+  for readers to leave. Between transactions the lock is released, so other
+  backups and deletes can commit while reclamation is in progress. Neither
+  operation has to wait for the other one to finish completely.
+- Segments that become obsolete while a reader might still need them are not
+  deleted but moved into a *quarantine* area (an atomic rename inside the
+  repository, which keeps already open file descriptors valid). Reads of such
+  segments transparently resolve to the quarantined copy, so a paused extract
+  keeps working to the last byte.
+- Once all the relevant extracts have finished, run ``borg compact --online``
+  again. The expired quarantined segments are then deleted and their disk
+  space is returned. Leases of processes that died are reclaimed
+  automatically.
+
+For the same deletion history, with no reader active, the online entry point
+reclaims the same big blocks of expired data that a normal ``borg compact``
+would return. If reclamation is killed and its last persisted write left only
+partial bytes, reopening the repository keeps every previously committed
+backup and delete (the partial, uncommitted write is discarded by the usual
+transaction recovery); readers continue with their snapshots, and another
+``borg compact --online`` frees the remaining reclaimable space.
+
+Typical administration::
+
+    # reclaim space while the repository stays in use
+    borg compact --online /path/to/repo
+
+    # after long running extracts have finished, return the quarantined space
+    borg compact --online /path/to/repo
+
+``--online-step N`` bounds how many segments are handled per micro-transaction
+(the default of 1 keeps each exclusive lock hold very short). ``--dry-run`` is
+supported and performs no changes.
+
 .. _append_only_mode:
 
 Append-only mode (forbid compaction)

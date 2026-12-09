@@ -368,6 +368,7 @@ class Lock:
     def __init__(self, path, exclusive=False, sleep=None, timeout=None, id=None):
         self.path = path
         self.is_exclusive = exclusive
+        self.cooperative = False
         self.sleep = sleep
         self.timeout = timeout
         self.id = id or platform.get_process_id()
@@ -387,12 +388,15 @@ class Lock:
     def __repr__(self):
         return f"<{self.__class__.__name__}: {self.id!r}>"
 
-    def acquire(self, exclusive=None, remove=None, sleep=None):
+    def acquire(self, exclusive=None, remove=None, sleep=None, block=True):
         if exclusive is None:
             exclusive = self.is_exclusive
         sleep = sleep or self.sleep or 0.2
         if exclusive:
-            self._wait_for_readers_finishing(remove, sleep)
+            if block:
+                self._wait_for_readers_finishing(remove, sleep)
+            else:
+                self._try_acquire_exclusive(remove)
             self._roster.modify(EXCLUSIVE, ADD)
         else:
             with self._lock:
@@ -401,6 +405,28 @@ class Lock:
                 self._roster.modify(SHARED, ADD)
         self.is_exclusive = exclusive
         return self
+
+    def _try_acquire_exclusive(self, remove):
+        """
+        Try once to become the sole lock holder, without waiting for shared
+        lock holders (readers) to go away. Used by online space reclamation,
+        which must not block on long running extracts.
+        Raises LockErrorT if shared lock holders are currently registered.
+        """
+        self._lock.acquire()
+        try:
+            if remove is not None:
+                self._roster.modify(remove, REMOVE)
+            if len(self._roster.get(SHARED)) != 0:
+                if remove is not None:
+                    # undo the roster change, so the caller can retry later
+                    self._roster.modify(remove, ADD)
+                raise LockErrorT(self.path)
+        except BaseException:
+            self._lock.release()
+            raise
+        # note: we keep the exclusive mutex lock, exactly like
+        # _wait_for_readers_finishing does on success.
 
     def _wait_for_readers_finishing(self, remove, sleep):
         timer = TimeoutTimer(self.timeout, sleep).start()
@@ -425,6 +451,11 @@ class Lock:
 
     def release(self):
         if self.is_exclusive:
+            if getattr(self, 'cooperative', False):
+                # a cooperative exclusive lock coexists with shared readers;
+                # release it without going through the shared-aware path.
+                self.release_cooperative_exclusive()
+                return
             self._roster.modify(EXCLUSIVE, REMOVE)
             if self._roster.empty(EXCLUSIVE, SHARED):
                 self._roster.remove()
@@ -435,11 +466,47 @@ class Lock:
                 if self._roster.empty(EXCLUSIVE, SHARED):
                     self._roster.remove()
 
-    def upgrade(self):
+    def upgrade(self, block=True):
         # WARNING: if multiple read-lockers want to upgrade, it will deadlock because they
         # all will wait until the other read locks go away - and that won't happen.
+        # With block=False, LockErrorT is raised immediately instead of waiting.
         if not self.is_exclusive:
-            self.acquire(exclusive=True, remove=SHARED)
+            self.acquire(exclusive=True, remove=SHARED, block=block)
+
+    def acquire_cooperative_exclusive(self):
+        """
+        Acquire the exclusive mutex *without* waiting for shared lock holders
+        (readers) to leave.
+
+        This is used by online space reclamation, which must be able to run
+        while long lived extracts hold shared locks. Safety against readers is
+        provided at a higher layer (reader leases plus segment quarantine), not
+        by excluding them from the lock roster. The exclusive mutex still
+        serializes the caller against all normal writers and against other
+        cooperative holders, so there is never more than one mutator at a time.
+        """
+        if self.is_exclusive:
+            return
+        self._lock.acquire()  # the directory mutex; may wait for other mutators
+        if not self.is_exclusive:
+            # we may have entered as a shared locker; move our roster entry so
+            # that we are registered as exclusive only (no stale SHARED entry
+            # that would block later normal writers).
+            self._roster.modify(SHARED, REMOVE)
+        self._roster.modify(EXCLUSIVE, ADD)
+        self.is_exclusive = True
+        self.cooperative = True
+
+    def release_cooperative_exclusive(self):
+        """Release a lock previously taken with acquire_cooperative_exclusive()."""
+        if not (self.is_exclusive and getattr(self, 'cooperative', False)):
+            return
+        self._roster.modify(EXCLUSIVE, REMOVE)
+        if self._roster.empty(EXCLUSIVE, SHARED):
+            self._roster.remove()
+        self._lock.release()
+        self.is_exclusive = False
+        self.cooperative = False
 
     def downgrade(self):
         if self.is_exclusive:

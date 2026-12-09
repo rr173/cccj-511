@@ -179,9 +179,13 @@ def with_repository(fake=False, invert_fake=False, create=False, lock=True,
                                               lock_wait=self.lock_wait, lock=lock, append_only=append_only,
                                               make_parent_dirs=make_parent_dirs, args=args)
             else:
+                # Online compaction must not pin the repository with a reader
+                # lease of its own, otherwise it could never reclaim anything.
+                use_reader_lease = not getattr(args, 'online', False)
                 repository = Repository(location.path, create=create, exclusive=argument(args, exclusive),
                                         lock_wait=self.lock_wait, lock=lock, append_only=append_only,
-                                        storage_quota=storage_quota, make_parent_dirs=make_parent_dirs)
+                                        storage_quota=storage_quota, make_parent_dirs=make_parent_dirs,
+                                        use_reader_lease=use_reader_lease)
             with repository:
                 if manifest or cache:
                     kwargs['manifest'], kwargs['key'] = Manifest.load(repository, compatibility)
@@ -2026,9 +2030,39 @@ class Archiver:
         print('Deleted copy task %s (state was %s). Staged objects were not removed.'
               % (task['id'], task['state']))
 
-    @with_repository(manifest=False, exclusive=True)
+    @with_repository(manifest=False)
     def do_compact(self, args, repository):
         """compact segment files in the repository"""
+        if getattr(args, 'online', False):
+            from .remote import RemoteRepository
+            if isinstance(repository, RemoteRepository):
+                raise Error('borg compact --online is only supported for local repositories.')
+            if repository.append_only:
+                raise Error('can not compact an append only repository.')
+            if not args.dry_run:  # support --dry-run to simplify scripting
+                from .online import online_reclaim
+                # Online reclamation acquires and releases the repository lock
+                # itself in short, reader-tolerant slices. The decorator only
+                # opened a shared lock to get here, so hand it over instead of
+                # nesting a second lock.
+                decorator_lock = repository.lock
+                repository.lock = None
+                try:
+                    threshold = args.threshold / 100
+                    summary = online_reclaim(repository, threshold=threshold,
+                                             max_segments_per_step=args.online_step)
+                finally:
+                    repository.lock = decorator_lock
+                logger.info('Online reclamation summary: %d segment(s) compacted, '
+                            '%d quarantined, %d deleted, about %s freed.',
+                            summary['compacted'], summary['quarantined'],
+                            summary['deleted'], format_file_size(summary['reclaimed_bytes']))
+            return
+        # Normal (offline) compaction needs an exclusive lock. We were opened
+        # with a shared lock by the decorator, so upgrade now - this preserves
+        # the historical behavior of failing when readers are active.
+        if not args.dry_run:
+            repository.lock.upgrade()
         if not args.dry_run:  # support --dry-run to simplify scripting
             # see the comment in do_with_lock about why we do it like this:
             data = repository.get(Manifest.MANIFEST_ID)
@@ -3570,6 +3604,27 @@ class Archiver:
         due to a bug. It is enough to do that once per repository. After cleaning up the
         commits, borg will also do a normal compaction.
 
+        Online space reclamation (``--online``)
+        ---------------------------------------
+
+        Normal compaction requires an exclusive repository lock for its whole
+        runtime and therefore fails when other processes hold the repository
+        (e.g. long running backups or extracts). ``--online`` performs the same
+        space reclamation without requiring a cleanup window:
+
+        - the work is split into small transactions that only briefly hold the
+          exclusive lock, so independent backups and deletes can commit while
+          reclamation is running;
+        - segments still needed by running extracts are moved into a quarantine
+          area instead of being deleted, so extracts keep reading their own
+          snapshot to the last byte even if their output is paused;
+        - once those extracts have finished, run ``borg compact --online``
+          again to actually delete the quarantined segments and return their
+          disk space.
+
+        Reader processes register a lease when they open the repository; leases
+        of processes that died are reclaimed automatically.
+
         See :ref:`separate_compaction` in Additional Notes for more details.
         """)
         subparser = subparsers.add_parser('compact', parents=[common_parser], add_help=False,
@@ -3587,6 +3642,15 @@ class Archiver:
         subparser.add_argument('--threshold', metavar='PERCENT', dest='threshold',
                                type=int, default=10,
                                help='set minimum threshold for saved space in PERCENT (Default: 10)')
+        subparser.add_argument('--online', dest='online', action='store_true',
+                               help='online mode: reclaim space without blocking concurrent '
+                                    'backups, deletes and long running extracts; obsolete '
+                                    'segments still needed by readers are quarantined and '
+                                    'deleted by a later invocation')
+        subparser.add_argument('--online-step', metavar='SEGMENTS', dest='online_step',
+                               type=int, default=1,
+                               help='maximum number of segments reclaimed per online '
+                                    'micro-transaction (default: 1, keeps lock hold time short)')
 
         # borg copy ... (batched cross-repository archive copy)
         copy_epilog = process_epilog("""

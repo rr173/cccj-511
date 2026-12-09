@@ -174,7 +174,7 @@ class Repository:
 
     def __init__(self, path, create=False, exclusive=False, lock_wait=None, lock=True,
                  append_only=False, storage_quota=None, check_segment_magic=True,
-                 make_parent_dirs=False):
+                 make_parent_dirs=False, use_reader_lease=True, lock_id=None):
         self.path = os.path.abspath(path)
         self._location = Location('file://%s' % self.path)
         self.io = None  # type: LoggedIO
@@ -200,6 +200,11 @@ class Repository:
         self.transaction_doomed = None
         self.check_segment_magic = check_segment_magic
         self.make_parent_dirs = make_parent_dirs
+        self.reader_lease = None
+        self.use_reader_lease = use_reader_lease
+        # Optional distinct lock identity, used by tests to simulate multiple
+        # independent processes against the same repository.
+        self.lock_id = lock_id
 
     def __del__(self):
         if self.lock:
@@ -462,7 +467,8 @@ class Repository:
         if not stat.S_ISDIR(st.st_mode):
             raise self.InvalidRepository(path)
         if lock:
-            self.lock = Lock(os.path.join(path, 'lock'), exclusive, timeout=lock_wait).acquire()
+            self.lock = Lock(os.path.join(path, 'lock'), exclusive,
+                             timeout=lock_wait, id=self.lock_id).acquire()
         else:
             self.lock = None
         self.config = ConfigParser(interpolation=None)
@@ -496,6 +502,33 @@ class Repository:
             self.storage_quota = parse_file_size(self.config.get('repository', 'storage_quota', fallback=0))
         self.id = hex_to_bin(self.config.get('repository', 'id').strip(), length=32)
         self.io = LoggedIO(self.path, self.max_segment_size, self.segments_per_dir)
+        # Readers (shared lock) get a lease pinning the committed snapshot they
+        # are going to use and become aware of quarantined segments. Writers
+        # don't need a lease and never read from quarantine themselves.
+        from .online import ReaderLease, install_quarantine_support
+        install_quarantine_support(self)
+        self.reader_lease = None
+        # Readers pin the committed transaction that is current at open time.
+        # All their subsequent reads go through that snapshot's index, so a
+        # backup/delete committing while the reader is running can neither hide
+        # nor change the data the reader observes. Writers pin nothing.
+        self.pinned_transaction_id = None
+        self._pinned_index = None
+        if lock and not exclusive and self.use_reader_lease:
+            transaction_id = self.io.get_segments_transaction_id()
+            if transaction_id is not None:
+                self.pinned_transaction_id = transaction_id
+                self.reader_lease = ReaderLease(os.path.join(self.path, 'online'))
+                self.reader_lease.acquire(transaction_id)
+                # Eagerly load the snapshot index while index.<txn> still
+                # exists: a later writer removes old index files, so a lazy
+                # load could no longer find the snapshot this reader is pinned
+                # to. The load is best-effort - if the index is missing (e.g. a
+                # repository that needs segment replay), we leave it for the
+                # normal open_index() recovery path on the first read.
+                if os.path.exists(os.path.join(self.path,
+                                                'index.%d' % transaction_id)):
+                    self._pinned_index = self.open_index(transaction_id)
         if self.check_segment_magic:
             # read a segment and check whether we are dealing with a non-upgraded Attic repository
             segment = self.io.get_latest_segment()
@@ -504,6 +537,9 @@ class Repository:
                 raise self.AtticRepository(path)
 
     def close(self):
+        if self.reader_lease is not None:
+            self.reader_lease.release()
+            self.reader_lease = None
         if self.lock:
             if self.io:
                 self.io.close()
@@ -511,8 +547,14 @@ class Repository:
             self.lock.release()
             self.lock = None
 
-    def commit(self, save_space=False, compact=True, threshold=0.1, cleanup_commits=False):
+    def commit(self, save_space=False, compact=True, threshold=0.1, cleanup_commits=False,
+               only_segments=None):
         """Commit transaction
+
+        *only_segments* is used by online space reclamation: when given, the
+        compaction step only processes the listed segments while all other
+        hints/index bookkeeping is persisted unchanged, which keeps each
+        online micro-transaction short and bounded.
         """
         # save_space is not used anymore, but stays for RPC/API compatibility.
         if self.transaction_doomed:
@@ -532,7 +574,11 @@ class Repository:
                     if os.path.getsize(filename) == 17:
                         self.segments[segment] = 0
                         self.compact[segment] = LoggedIO.header_fmt.size
-            self.compact_segments(threshold)
+            if only_segments is None:
+                # keep the historical call signature for the default path
+                self.compact_segments(threshold)
+            else:
+                self.compact_segments(threshold, only_segments=only_segments)
         self.write_index()
         self.rollback()
 
@@ -773,8 +819,13 @@ class Repository:
             logger.info('Storage quota: %s out of %s used.',
                         format_file_size(self.storage_quota_use), format_file_size(self.storage_quota))
 
-    def compact_segments(self, threshold):
+    def compact_segments(self, threshold, only_segments=None):
         """Compact sparse segments by copying data into new segments
+
+        If *only_segments* is given, only these segment numbers are considered
+        for compaction; all other entries of self.compact are left untouched.
+        This is used by online reclamation to keep individual transactions
+        small while preserving the full hints bookkeeping.
         """
         if not self.compact:
             logger.debug('nothing to do: compact empty')
@@ -804,7 +855,11 @@ class Repository:
         logger.debug('Compaction started (threshold is %i%%).', threshold * 100)
         pi = ProgressIndicatorPercent(total=len(self.compact), msg='Compacting segments %3.0f%%', step=1,
                                       msgid='repository.compact_segments')
+        did_work = False
         for segment, freeable_space in sorted(self.compact.items()):
+            if only_segments is not None and segment not in only_segments:
+                pi.show()
+                continue
             if not self.io.segment_exists(segment):
                 logger.warning('segment %d not found, but listed in compaction data', segment)
                 del self.compact[segment]
@@ -909,9 +964,13 @@ class Repository:
                             del self.shadow_index[key]
             assert segments[segment] == 0, 'Corrupted segment reference count - corrupted index or hints'
             unused.append(segment)
+            did_work = True
             pi.show()
         pi.finish()
-        complete_xfer(intermediate=False)
+        if did_work:
+            complete_xfer(intermediate=False)
+        else:
+            logger.debug('compaction skipped: no eligible segments')
         self.io.clear_empty_dirs()
         quota_use_after = self.storage_quota_use
         logger.info('compaction freed about %s repository space.', format_file_size(quota_use_before - quota_use_after))
@@ -1171,23 +1230,52 @@ class Repository:
         # note: when used in remote mode, this is time limited, see RemoteRepository.shutdown_time.
         self._rollback(cleanup=False)
 
-    def __len__(self):
+    def _read_index(self):
+        """
+        Return the index a read operation should use.
+
+        A reader (shared lock with a reader lease) always reads the index of
+        the transaction that was committed when it opened the repository.
+        That index is loaded once and cached, giving snapshot isolation even
+        while other processes commit newer transactions. Writers and unlocked
+        access use the normal, latest committed index.
+        """
+        if self.pinned_transaction_id is not None:
+            if self._pinned_index is None:
+                pinned_path = os.path.join(
+                    self.path, 'index.%d' % self.pinned_transaction_id)
+                if os.path.exists(pinned_path):
+                    # normal case: the snapshot index is still on disk
+                    self._pinned_index = self.open_index(self.pinned_transaction_id)
+                else:
+                    # The pinned index file is gone (e.g. a writer committed a
+                    # newer transaction before this reader's first read, or the
+                    # repository needs segment replay). Snapshot isolation can
+                    # no longer be served from a file, so release the lease and
+                    # drop the pin, then use the regular recovery / latest-index
+                    # path instead.
+                    if self.reader_lease is not None:
+                        self.reader_lease.release()
+                        self.reader_lease = None
+                    self.pinned_transaction_id = None
+            if self._pinned_index is not None:
+                return self._pinned_index
         if not self.index:
             self.index = self.open_index(self.get_transaction_id())
-        return len(self.index)
+        return self.index
+
+    def __len__(self):
+        return len(self._read_index())
 
     def __contains__(self, id):
-        if not self.index:
-            self.index = self.open_index(self.get_transaction_id())
-        return id in self.index
+        return id in self._read_index()
 
     def list(self, limit=None, marker=None):
         """
         list <limit> IDs starting from after id <marker> - in index (pseudo-random) order.
         """
-        if not self.index:
-            self.index = self.open_index(self.get_transaction_id())
-        return [id_ for id_, _ in islice(self.index.iteritems(marker=marker), limit)]
+        index = self._read_index()
+        return [id_ for id_, _ in islice(index.iteritems(marker=marker), limit)]
 
     def scan(self, limit=None, marker=None):
         """
@@ -1233,10 +1321,9 @@ class Repository:
         return result
 
     def get(self, id):
-        if not self.index:
-            self.index = self.open_index(self.get_transaction_id())
+        index = self._read_index()
         try:
-            segment, offset = self.index[id]
+            segment, offset = index[id]
             return self.io.read(segment, offset, id)
         except KeyError:
             raise self.ObjectNotFound(id, self.path) from None
@@ -1343,6 +1430,17 @@ class LoggedIO:
         self.offset = 0
         self._write_fd = None
         self._fds_cleaned = 0
+        # When set (by online space reclamation, only for the duration of one
+        # micro-transaction), segments deleted via delete_segment() are moved
+        # here instead of being unlinked so that running readers keep access to
+        # their snapshot data. None means the normal (immediate unlink)
+        # behavior is used.
+        self.quarantine_dir = None
+        # Read-only location of quarantined segments, used to resolve reads of
+        # segments that online reclamation has moved away. Unlike
+        # quarantine_dir this is always set for readers but never causes a
+        # segment to be moved.
+        self.quarantine_lookup_dir = None
 
     def close(self):
         self.close_segment()
@@ -1458,7 +1556,28 @@ class LoggedIO:
         return seen_commit
 
     def segment_filename(self, segment):
-        return os.path.join(self.path, 'data', str(segment // self.segments_per_dir), str(segment))
+        filename = os.path.join(self.path, 'data', str(segment // self.segments_per_dir), str(segment))
+        if not os.path.exists(filename) and self.quarantine_lookup_dir is not None:
+            # Online reclamation may have moved the segment into quarantine.
+            # Resolve it directly (without a cached directory listing) so that
+            # readers which opened the repository before the move still find
+            # their snapshot data.
+            quarantined = os.path.join(self.quarantine_lookup_dir, str(segment))
+            if os.path.exists(quarantined):
+                return quarantined
+        return filename
+
+    def is_quarantined(self, segment):
+        """Check whether *segment* currently lives in the quarantine directory."""
+        if self.quarantine_lookup_dir is None:
+            return False
+        return os.path.exists(os.path.join(self.quarantine_lookup_dir, str(segment)))
+
+    def invalidate_quarantine_cache(self):
+        # The lookup is intentionally uncached (see segment_filename), so this
+        # is a no-op kept for API compatibility with callers written against
+        # earlier revisions.
+        return
 
     def get_write_fd(self, no_new=False, want_new=False, raise_full=False):
         if not no_new and (want_new or self.offset and self.offset > self.limit):
@@ -1526,6 +1645,28 @@ class LoggedIO:
         if segment in self.fds:
             del self.fds[segment]
         try:
+            if self.quarantine_dir is not None:
+                # Online reclamation mode (temporarily enabled by the online
+                # compactor for the duration of one micro-transaction): keep
+                # the segment reachable for readers that may still hold open
+                # file descriptors or may still look it up through their
+                # snapshot index. The move is atomic within the same file
+                # system and therefore keeps the inode alive. The online
+                # module unlinks the quarantined copy once no reader lease
+                # needs it any more.
+                os.makedirs(self.quarantine_dir, exist_ok=True)
+                target = os.path.join(self.quarantine_dir, str(segment))
+                try:
+                    os.replace(self.segment_filename(segment), target)
+                    sync_dir(self.quarantine_dir)
+                    return
+                except FileNotFoundError:
+                    return
+                except OSError as e:
+                    if e.errno != errno.ENOENT:
+                        raise
+                    # the quarantine directory vanished somehow; fall through
+                    # to the normal unlink behavior.
             safe_unlink(self.segment_filename(segment))
         except FileNotFoundError:
             pass
